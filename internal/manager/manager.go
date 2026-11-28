@@ -21,6 +21,7 @@ const (
 	googleFinancePriceCommand    = `=GOOGLEFINANCE("%s", "price")`
 	googleFinanceNameCommand     = `=GOOGLEFINANCE("%s", "name")`
 	googleFinanceCurrencyCommand = `=GOOGLEFINANCE("%s", "currency")`
+	googleFinanceFXCommand       = `=GOOGLEFINANCE("CURRENCY:%s%s")`
 	columnsPerAsset              = 3
 	defaultSheetName             = "price"
 	clearTimeout                 = 10 * time.Second
@@ -30,6 +31,11 @@ type AssetInfo struct {
 	Price    float64
 	Name     string
 	Currency string
+}
+
+type CurrencyPair struct {
+	From string
+	To   string
 }
 
 type Config struct {
@@ -190,6 +196,108 @@ func (m *GoogleFinanceManager) ReadAssetsContext(ctx context.Context, tickers []
 	return res, nil
 }
 
+type fxRequest struct {
+	from     string
+	to       string
+	cacheKey string
+	callers  []CurrencyPair
+}
+
+func (m *GoogleFinanceManager) ReadFXRates(pairs []CurrencyPair) (map[CurrencyPair]float64, error) {
+	return m.ReadFXRatesContext(context.Background(), pairs)
+}
+
+func (m *GoogleFinanceManager) ReadFXRatesContext(ctx context.Context, pairs []CurrencyPair) (map[CurrencyPair]float64, error) {
+	res := make(map[CurrencyPair]float64, len(pairs))
+	expired := make([]fxRequest, 0, len(pairs))
+	byKey := make(map[string]int, len(pairs))
+
+	for _, pair := range pairs {
+		from, err := normalizeCurrencyCode(pair.From)
+		if err != nil {
+			return nil, fmt.Errorf("ReadFXRates: %w", err)
+		}
+		to, err := normalizeCurrencyCode(pair.To)
+		if err != nil {
+			return nil, fmt.Errorf("ReadFXRates: %w", err)
+		}
+
+		if from == to {
+			res[pair] = 1.0
+			continue
+		}
+
+		cacheKey := "CURRENCY:" + from + to
+		if info, found := m.cache.Get(cacheKey); found {
+			res[pair] = info.Price
+			continue
+		}
+
+		if idx, ok := byKey[cacheKey]; ok {
+			expired[idx].callers = append(expired[idx].callers, pair)
+		} else {
+			byKey[cacheKey] = len(expired)
+			expired = append(expired, fxRequest{
+				from:     from,
+				to:       to,
+				cacheKey: cacheKey,
+				callers:  []CurrencyPair{pair},
+			})
+		}
+	}
+
+	if len(expired) == 0 {
+		return res, nil
+	}
+
+	slot, err := m.balancer.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("ReadFXRates: unable to acquire column slot: %w", err)
+	}
+
+	columnRange := formatSheetRange(m.sheetName, slot.Start, slot.Start, len(expired))
+
+	formulas := make([][]any, 0, len(expired))
+	for _, req := range expired {
+		formulas = append(formulas, []any{
+			fmt.Sprintf(googleFinanceFXCommand, req.from, req.to),
+		})
+	}
+
+	_, err = m.service.Spreadsheets.Values.Update(m.spreadsheetId, columnRange, &sheets.ValueRange{
+		Values: formulas,
+	}).ValueInputOption("USER_ENTERED").Context(ctx).Do()
+	if err != nil {
+		m.balancer.Release(slot)
+		return nil, fmt.Errorf("ReadFXRates: unable to write formulas: %w", err)
+	}
+
+	defer func() {
+		go m.clearAndRelease(columnRange, slot)
+	}()
+
+	resp, err := m.readValuesWithRetry(ctx, columnRange)
+	if err != nil {
+		return nil, fmt.Errorf("ReadFXRates: unable to read formulas: %w", err)
+	}
+
+	for i, req := range expired {
+		var row []any
+		if i < len(resp.Values) {
+			row = resp.Values[i]
+		}
+		rate, valid := parseFXRow(row)
+		if valid {
+			m.cache.Set(req.cacheKey, AssetInfo{Price: rate})
+		}
+		for _, caller := range req.callers {
+			res[caller] = rate
+		}
+	}
+
+	return res, nil
+}
+
 func (m *GoogleFinanceManager) clearAndRelease(columnRange string, slot balancer.ColumnSlot) {
 	defer m.balancer.Release(slot)
 
@@ -249,6 +357,19 @@ func validateTicker(ticker string) error {
 	return nil
 }
 
+func normalizeCurrencyCode(code string) (string, error) {
+	normalized := strings.ToUpper(strings.TrimSpace(code))
+	if len(normalized) != 3 {
+		return "", fmt.Errorf("invalid currency code %q: must be a 3-letter ASCII code", code)
+	}
+	for i := 0; i < len(normalized); i++ {
+		if normalized[i] < 'A' || normalized[i] > 'Z' {
+			return "", fmt.Errorf("invalid currency code %q: must be a 3-letter ASCII code", code)
+		}
+	}
+	return normalized, nil
+}
+
 func formatSheetRange(sheetName, startCol, endCol string, rows int) string {
 	needsQuoting := false
 	for _, r := range sheetName {
@@ -296,20 +417,29 @@ func cellString(row []any, idx int) string {
 	return strings.TrimSpace(fmt.Sprint(row[idx]))
 }
 
-func parseAssetRow(row []any) (AssetInfo, bool) {
-	price := -1.0
-	if len(row) > 0 && row[0] != nil {
-		if f, ok := row[0].(float64); ok {
-			price = f
-		} else {
-			rawPrice := cellString(row, 0)
-			if !isSheetError(rawPrice) {
-				if parsed, err := strconv.ParseFloat(rawPrice, 64); err == nil {
-					price = parsed
-				}
-			}
+func parsePriceCell(row []any) float64 {
+	if len(row) == 0 || row[0] == nil {
+		return -1.0
+	}
+	if f, ok := row[0].(float64); ok {
+		return f
+	}
+	rawPrice := cellString(row, 0)
+	if !isSheetError(rawPrice) {
+		if parsed, err := strconv.ParseFloat(rawPrice, 64); err == nil {
+			return parsed
 		}
 	}
+	return -1.0
+}
+
+func parseFXRow(row []any) (float64, bool) {
+	rate := parsePriceCell(row)
+	return rate, rate >= 0
+}
+
+func parseAssetRow(row []any) (AssetInfo, bool) {
+	price := parsePriceCell(row)
 
 	rawName := cellString(row, 1)
 	name := ""

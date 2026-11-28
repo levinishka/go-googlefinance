@@ -37,4 +37,15 @@ func main() {
 	for ticker, info := range assets {
 		fmt.Printf("%s: price=%.2f name=%q currency=%q\n", ticker, info.Price, info.Name, info.Currency)
 	}
+
+	fxRates, err := googleFinanceClient.ReadFXRates([]finance.CurrencyPair{
+		{From: "USD", To: "EUR"},
+		{From: "EUR", To: "GBP"},
+	})
+	if err != nil {
+		log.Fatalf("Failed to read FX rates: %v", err)
+	}
+	for pair, rate := range fxRates {
+		fmt.Printf("%s/%s: %.4f\n", pair.From, pair.To, rate)
+	}
 }

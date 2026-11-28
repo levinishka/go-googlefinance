@@ -24,6 +24,11 @@ type AssetInfo struct {
 	Currency string
 }
 
+type CurrencyPair struct {
+	From string
+	To   string
+}
+
 type GoogleFinanceClient struct {
 	mngr *manager.GoogleFinanceManager
 }
@@ -76,6 +81,31 @@ func (client *GoogleFinanceClient) ReadAssetsContext(ctx context.Context, ticker
 			Name:     info.Name,
 			Currency: info.Currency,
 		}
+	}
+	return res, nil
+}
+
+func (client *GoogleFinanceClient) ReadFXRates(pairs []CurrencyPair) (map[CurrencyPair]float64, error) {
+	return client.ReadFXRatesContext(context.Background(), pairs)
+}
+
+func (client *GoogleFinanceClient) ReadFXRatesContext(ctx context.Context, pairs []CurrencyPair) (map[CurrencyPair]float64, error) {
+	managerPairs := make([]manager.CurrencyPair, len(pairs))
+	for i, pair := range pairs {
+		managerPairs[i] = manager.CurrencyPair{
+			From: pair.From,
+			To:   pair.To,
+		}
+	}
+
+	raw, err := client.mngr.ReadFXRatesContext(ctx, managerPairs)
+	if err != nil {
+		return nil, err
+	}
+
+	res := make(map[CurrencyPair]float64, len(raw))
+	for pair, rate := range raw {
+		res[CurrencyPair{From: pair.From, To: pair.To}] = rate
 	}
 	return res, nil
 }

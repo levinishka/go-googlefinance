@@ -75,5 +75,14 @@ func main() {
 		log.Fatalf("Failed to read assets: %v", err)
 	}
 	fmt.Println(assets)
+
+	fxRates, err := googleFinanceClient.ReadFXRates([]finance.CurrencyPair{
+		{From: "USD", To: "EUR"},
+		{From: "EUR", To: "GBP"},
+	})
+	if err != nil {
+		log.Fatalf("Failed to read FX rates: %v", err)
+	}
+	fmt.Println(fxRates)
 }
 ```
